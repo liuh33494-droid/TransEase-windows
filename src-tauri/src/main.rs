@@ -2,9 +2,45 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{Emitter, Manager, WebviewWindow};
 use tauri_plugin_global_shortcut::{Code, Modifiers, ShortcutState};
+
+/// Google 通道 90 秒熔断截止时间戳（秒），防止国内无代理时每次白等 8 秒超时
+static GOOGLE_CIRCUIT_OPEN_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn is_google_circuit_open() -> bool {
+    now_unix_secs() < GOOGLE_CIRCUIT_OPEN_UNTIL.load(Ordering::Relaxed)
+}
+
+fn trip_google_circuit() {
+    GOOGLE_CIRCUIT_OPEN_UNTIL.store(now_unix_secs().saturating_add(90), Ordering::Relaxed);
+}
+
+fn reset_google_circuit() {
+    GOOGLE_CIRCUIT_OPEN_UNTIL.store(0, Ordering::Relaxed);
+}
+
+fn is_valid_mymemory_translation(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let upper = trimmed.to_uppercase();
+    !(upper.contains("MYMEMORY WARNING")
+        || upper.contains("QUERY LENGTH LIMIT EXCEEDED")
+        || upper.contains("PLEASE SELECT TWO DISTINCT LANGUAGES")
+        || upper.contains("INVALID LANGUAGE PAIR"))
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct BaiduTestResponse {
@@ -228,12 +264,22 @@ async fn request_mymemory_translate(
     source_lang: &str,
     target_lang: &str,
 ) -> Result<(String, String), String> {
+    let tl = map_google_lang(target_lang);
     let sl = if source_lang == "auto" {
-        "en"
+        let has_cjk = text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+        if has_cjk {
+            "zh-CN"
+        } else if tl == "en" {
+            "zh-CN"
+        } else {
+            "en"
+        }
     } else {
         map_google_lang(source_lang)
     };
-    let tl = map_google_lang(target_lang);
+    if sl == tl {
+        return Ok((text.trim().to_string(), sl.to_string()));
+    }
     let langpair = format!("{}|{}", sl, tl);
 
     let res = client
@@ -264,8 +310,8 @@ async fn request_mymemory_translate(
         .unwrap_or("")
         .trim()
         .to_string();
-    if translated.is_empty() {
-        return Err("MyMemory 译文为空".into());
+    if !is_valid_mymemory_translation(&translated) {
+        return Err("MyMemory 译文为空或超出免费额度限制".into());
     }
     Ok((translated, sl.to_string()))
 }
@@ -425,14 +471,22 @@ async fn translate_text(
                 }
             }
 
-            if let Ok((translated, detected)) = request_google_translate(&client, clean_text, &source_lang, &target_lang).await {
-                return Ok(TranslateResponse {
-                    success: true,
-                    translated_text: translated,
-                    detected_source: detected,
-                    engine_used: "Google 极速".into(),
-                    error_message: String::new(),
-                });
+            if !is_google_circuit_open() {
+                match request_google_translate(&client, clean_text, &source_lang, &target_lang).await {
+                    Ok((translated, detected)) => {
+                        reset_google_circuit();
+                        return Ok(TranslateResponse {
+                            success: true,
+                            translated_text: translated,
+                            detected_source: detected,
+                            engine_used: "Google 极速".into(),
+                            error_message: String::new(),
+                        });
+                    }
+                    Err(_) => {
+                        trip_google_circuit();
+                    }
+                }
             }
 
             match request_mymemory_translate(&client, clean_text, &source_lang, &target_lang).await {
@@ -503,6 +557,26 @@ fn main() {
                 Err(_) => {
                     let _ = app.handle().plugin(tauri_plugin_global_shortcut::Builder::<tauri::Wry>::new().build());
                 }
+            }
+            if let Some(tray) = app.tray_by_id("main") {
+                tray.on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(win) = tray.app_handle().get_webview_window("main") {
+                            let visible = win.is_visible().unwrap_or(false);
+                            if visible {
+                                let _ = win.hide();
+                            } else {
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                        }
+                    }
+                });
             }
             Ok(())
         })
